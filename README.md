@@ -75,6 +75,42 @@ tools/
                       (node tools/auto-player.js)
 ```
 
+## Toon demo — `game-toon/`
+
+A visual-only variant of the same game, built 28 Nov 2026 to see the
+line-art-animation style on the 3D game. Gameplay code is untouched
+(`state.js`, `stage.js`, `camera.js`, `audio.js`, `hud.js` are byte-identical
+to `game/`); only the look changed. Play it on port 8124:
+
+```bash
+cd game-toon && python3 -m http.server 8124
+# open http://127.0.0.1:8124/index.html in desktop Chrome
+```
+
+What changed (`js/toon.js` + re-skinned `world.js` / `character.js` /
+`enemies.js` / `main.js` / `index.html`):
+
+- **Toon shading:** every lit surface is a `MeshToonMaterial` with a 3-step
+  gradient map (90 / 165 / 255, NearestFilter) — flat colour bands, no
+  smooth shading. `NoToneMapping` (the rebuild's ACES 0.65 washed the
+  scene out; first toon pass blew the ground to white because hemi 1.0 +
+  sun 1.25 ≈ 2× light — now hemi 0.45 + sun 0.7 ≈ 1.0 total).
+- **Ink outlines:** inverted-hull (BackSide ink mesh) — relative scale on
+  character/drone/target parts, fixed 0.05 m pad on world props so the pen
+  weight (~0.025 m per side, ≈1.4% of the 1.9 m character) stays constant
+  whatever the prop size. Applied by a post-pass over `obstacleMeshes`
+  (closed solids only; planes, circles, torus and unlit glow skipped).
+- **Palette** (line-art-animation `style.md`): ink `#1c1c1c`, paper
+  `#fdfcf8`, warm paper sky `#f3ead6`, two flat muted accents used
+  sparingly — muted red `#b23a2e` (cap, banners, targets, wave text) and
+  indigo `#3a4a7a` (jacket, drones). HUD restyled to paper panels with ink
+  borders; screens are clean paper cards (0.9 opacity).
+- **Honest limits:** hull outlines vary a little with part size and can
+  pinch on sharp box corners — visible on some crate edges if you look for
+  it. The toon bands are soft (the yard is evenly lit, so most faces sit
+  in the top band). The toon *engine* (raea) is not involved — this is the
+  line-art look translated to vanilla Three.js r149.
+
 ## Honest limits
 
 - Live play with a real mouse (Pointer Lock) has not been playtested — headless browsers can't lock the pointer. Mouse-look, shooting and wave flow are verified by code, the auto-player simulation and the same render path the screenshots use.
