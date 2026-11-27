@@ -94,7 +94,12 @@
   }
 
   function lockPointer() {
-    try { renderer.domElement.requestPointerLock(); } catch (e) { /* headless */ }
+    try {
+      var p = renderer.domElement.requestPointerLock();
+      // Headless / denied: requestPointerLock returns a rejected promise in
+      // newer Chrome — swallow it so it never surfaces as a page error.
+      if (p && p.catch) p.catch(function () { /* pointer lock unavailable */ });
+    } catch (e) { /* headless */ }
   }
 
   function startGame() {

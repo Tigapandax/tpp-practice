@@ -6,26 +6,6 @@
     setTimeout(function () { window.__ready = true; }, delay || 900);
   }
 
-  function placeDrone(x, z, y) {
-    // startWave(1) queues spawns; poll until a drone exists, then pin it
-    // in place (speed 0) so the staged frame is deterministic.
-    var tries = 0;
-    var iv = setInterval(function () {
-      tries++;
-      var found = null;
-      window.RGGame.enemies.shootables().forEach(function (m) {
-        if (!found && m.userData.kind === 'drone') found = m.userData.ref;
-      });
-      if (found || tries > 16) {
-        clearInterval(iv);
-        if (found) {
-          found.position.set(x, y || 1.7, z);
-          found.userData.speed = 0;
-        }
-      }
-    }, 300);
-  }
-
   function apply(shot) {
     var G = window.RGGame;
     if (shot === 'start') {
@@ -42,7 +22,7 @@
       G.camDist = 5.4;
       G.stage = { moveSpeed: 6 };
       // a drone mid-yard, pinned in place for a busy frame
-      placeDrone(-4, 2, 1.7);
+      G.enemies.spawnDroneAt(-4, 2, 1.7);
       ready(2600);
       return;
     }
@@ -54,7 +34,7 @@
       G.camDist = 3.4;
       G.aiming = true;
       G.stage = { moveSpeed: 0 };
-      placeDrone(0, -2, 1.7);
+      G.enemies.spawnDroneAt(0, -2, 1.7);
       ready(2600);
       return;
     }

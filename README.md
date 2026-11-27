@@ -34,6 +34,7 @@ No build step, no network at runtime. Three.js r149 is vendored locally under `g
 - **HUD:** score, wave, timer, health bar, ammo, crosshair, hitmarker, damage vignette, wave banners.
 - **Character:** a humanoid built from Three.js primitives with procedural walk/run/idle/jump animation — no external models or assets.
 - **Camera:** over-shoulder follow with raycast collision — it pulls in when a crate or wall would block the view, and never clips through the world.
+- **Environment:** a dressed yard — barrel clusters, stacked crates, sandbag lines, trees and bushes, lamp posts, fence banners, a watchtower and a shed, dirt patches, a worn path, grass tufts, rocks, clouds and a dusk sun. All solid props are collidable for the player and the camera; sightlines and movement lanes stay open.
 - **Audio:** synthesised WebAudio sound effects (shots, hits, explosions, waves). No audio files.
 - **Screenshots:** `game/screenshots/` holds 4 real renders (title, gameplay, over-shoulder aim, win screen), staged deterministically with `?shot=start|play|aim|end`.
 

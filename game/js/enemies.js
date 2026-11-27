@@ -74,6 +74,14 @@
 
     return {
       waves: WAVES,
+      // Staging helper (?shot= screenshots): spawn a drone immediately at a
+      // fixed spot, pinned in place — deterministic, no spawn-queue timing.
+      spawnDroneAt: function (x, z, y) {
+        var g = spawnDrone();
+        g.position.set(x, y || 1.7, z);
+        g.userData.speed = 0;
+        return g;
+      },
       startWave: function (n, playerPos) {
         var w = WAVES[Math.min(n - 1, WAVES.length - 1)];
         queue = [];
