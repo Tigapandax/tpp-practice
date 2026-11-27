@@ -1,8 +1,16 @@
-// Rearguard — the player character: a humanoid built from Three.js primitives.
-// Procedural walk/run/idle/jump animation, no external models or assets.
-// The character faces local +Z. The camera sits behind at -Z.
+// Rearguard — the player character: a humanoid built from Three.js
+// primitives. ONE pose source per joint per frame (raea characters):
+// draw(state) computes every joint rotation from the state machine leaf,
+// frames-in-state, walk phase and aim flag — never mixing sources, never
+// reading wall-clock time. Squash on land, gun barrel aligned to the view
+// direction (verified in the aim screenshot). The character faces +Z;
+// the camera sits behind at -Z.
 (function () {
-  function lambert(color) { return new THREE.MeshLambertMaterial({ color: color }); }
+  var matCache = {};
+  function lambert(color) {
+    if (!matCache[color]) matCache[color] = new THREE.MeshLambertMaterial({ color: color });
+    return matCache[color];
+  }
 
   function limb(w, h, d, color, px, py, pz) {
     var pivot = new THREE.Group();
@@ -17,7 +25,6 @@
     var group = new THREE.Group();
     var skin = 0xd9a066, jacket = 0x2e6f6a, pants = 0x3a3f4a, boots = 0x2a2118, capC = 0xc96f2e;
 
-    // Legs — pivots at the hips (y 0.92)
     var legL = limb(0.2, 0.85, 0.22, pants, -0.14, 0.92, 0);
     var legR = limb(0.2, 0.85, 0.22, pants, 0.14, 0.92, 0);
     var bootL = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.12, 0.34), lambert(boots));
@@ -25,7 +32,6 @@
     var bootR = bootL.clone(); legR.pivot.add(bootR);
     group.add(legL.pivot); group.add(legR.pivot);
 
-    // Torso
     var torso = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.68, 0.34), lambert(jacket));
     torso.position.set(0, 1.28, 0);
     group.add(torso);
@@ -36,7 +42,6 @@
     vest.position.set(0, 1.32, 0);
     group.add(vest);
 
-    // Head + cap
     var head = new THREE.Mesh(new THREE.SphereGeometry(0.19, 14, 10), lambert(skin));
     head.position.set(0, 1.74, 0);
     group.add(head);
@@ -47,12 +52,13 @@
     brim.position.set(0, 1.85, 0.22);
     group.add(brim);
 
-    // Arms — pivots at the shoulders (y 1.52)
     var armL = limb(0.16, 0.62, 0.18, jacket, -0.38, 1.52, 0);
     var armR = limb(0.16, 0.62, 0.18, jacket, 0.38, 1.52, 0);
     group.add(armL.pivot); group.add(armR.pivot);
 
-    // Gun held in the right hand, pointing local +Z (character forward)
+    // Gun held in the right hand, barrel along local +Z (character forward).
+    // The gun group is rotated +90° about X so its +Z runs down the arm
+    // (-Y); when the arm raises to aim, the barrel points forward.
     var gun = new THREE.Group();
     var gunBody = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.13, 0.5), lambert(0x23262c));
     gun.add(gunBody);
@@ -66,74 +72,84 @@
     var muzzle = new THREE.Object3D();
     muzzle.position.set(0, 0.02, 0.56);
     gun.add(muzzle);
-    // muzzle flash quad (hidden unless firing)
-    var flash = new THREE.Mesh(new THREE.PlaneGeometry(0.34, 0.34), new THREE.MeshBasicMaterial({ color: 0xffd166, transparent: true, opacity: 0, side: THREE.DoubleSide }));
+    var flash = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.34, 0.34),
+      new THREE.MeshBasicMaterial({ color: 0xffd166, transparent: true, opacity: 0, side: THREE.DoubleSide })
+    );
     flash.position.set(0, 0.02, 0.62);
     gun.add(flash);
     gun.position.set(0, -0.64, 0.12);
-    // Barrel along the gun's local +Z; rotate it so +Z points down the arm
-    // (arm -Y). When the arm raises to aim, the barrel points forward.
     gun.rotation.x = Math.PI / 2;
     armR.pivot.add(gun);
 
     scene.add(group);
 
-    var phase = 0;
-    var flashTimer = 0;
+    var flashF = 0;
     var tmpV = new THREE.Vector3();
 
-    function setAimPose(aiming) {
-      if (aiming) {
-        // right arm raised forward, gun level; left arm braced across the chest
-        armR.pivot.rotation.set(-1.45, 0, 0);
-        armL.pivot.rotation.set(-0.9, 0, 0.55);
+    // Single pose function: every joint is written from state each frame.
+    function draw(p) {
+      var leaf = p.sm.state, inState = p.sm.frames;
+      var swing = Math.min(0.85, p.moveSpeed * 0.14);
+      var s = Math.sin(p.phase);
+      var legLx = 0, legRx = 0, armLx = 0, armRx = 0, armLz = 0, torsoX = 0, torsoY = 1.28;
+      var squash = 1;
+
+      if (leaf === 'air') {
+        legLx = -0.55; legRx = 0.45;
+        armLx = -0.5; armRx = -0.5;
+      } else if (leaf === 'land') {
+        // squash on land, easing out over the 12-frame land state
+        var k = 1 - inState / 12;
+        squash = 1 - 0.3 * k;
+        legLx = -0.25 * k; legRx = 0.25 * k;
+      } else if (leaf === 'hurt') {
+        // flinch: lean back, arms up (frames-in-state drives the ease)
+        var hk = inState < 6 ? inState / 6 : 1 - (inState - 6) / 14;
+        torsoX = -0.18 * hk;
+        armLx = -0.9 * hk; armRx = -0.9 * hk;
+      } else if (p.moveSpeed > 0.4) {
+        legLx = s * swing; legRx = -s * swing;
+        armLx = -s * swing * 0.8; armRx = s * swing * 0.8;
+        torsoX = Math.min(0.14, p.moveSpeed * 0.014);
+        // body bob from the walk phase (not wall-clock time)
+        torsoY = 1.28 + Math.abs(Math.cos(p.phase)) * 0.03;
       } else {
-        armR.pivot.rotation.set(0, 0, 0);
-        armL.pivot.rotation.set(0, 0, 0);
+        // idle: gentle breathing from the walk phase (phase advances slowly
+        // even at rest because the step keeps it moving at 2.2 rad/s)
+        torsoY = 1.28 + Math.sin(p.phase * 0.45) * 0.012;
+      }
+
+      if (p.aiming) {
+        // aim pose overrides the arms only — legs keep their gait
+        armRx = -1.45; armLx = -0.9; armLz = 0.55;
+      }
+
+      legL.pivot.rotation.x = legLx;
+      legR.pivot.rotation.x = legRx;
+      armL.pivot.rotation.set(armLx, 0, armLz);
+      armR.pivot.rotation.set(armRx, 0, 0);
+      torso.rotation.x = torsoX;
+      torso.position.y = torsoY;
+      group.scale.set(1 + (1 - squash) * 0.12, squash, 1 + (1 - squash) * 0.12);
+      group.position.set(p.x, p.y, p.z);
+      group.rotation.y = p.yaw;
+
+      if (flashF > 0) {
+        flashF -= 1;
+        if (flashF <= 0) flash.material.opacity = 0;
+        else flash.rotation.z = p.phase * 2.1; // deterministic, from state
       }
     }
 
     return {
       group: group,
-      setYaw: function (yaw) { group.rotation.y = yaw; },
-      getYaw: function () { return group.rotation.y; },
-      flashMuzzle: function () { flash.material.opacity = 0.95; flashTimer = 0.06; },
+      draw: draw,
+      flashMuzzle: function () { flash.material.opacity = 0.95; flashF = 4; },
       muzzleWorld: function () { muzzle.getWorldPosition(tmpV); return tmpV.clone(); },
       headWorld: function () {
         tmpV.set(0, 1.62, 0);
         return group.localToWorld(tmpV.clone());
-      },
-      update: function (dt, moveSpeed, aiming, grounded) {
-        phase += dt * (2.2 + moveSpeed * 1.55);
-        var swing = Math.min(0.85, moveSpeed * 0.14);
-        if (!grounded) {
-          // tucked legs mid-jump, arms slightly out
-          legL.pivot.rotation.x = -0.55; legR.pivot.rotation.x = 0.45;
-          if (!aiming) { armL.pivot.rotation.x = -0.5; armR.pivot.rotation.x = -0.5; }
-        } else if (moveSpeed > 0.4) {
-          var s = Math.sin(phase);
-          legL.pivot.rotation.x = s * swing;
-          legR.pivot.rotation.x = -s * swing;
-          if (!aiming) {
-            armL.pivot.rotation.x = -s * swing * 0.8;
-            armR.pivot.rotation.x = s * swing * 0.8;
-          }
-          // slight forward lean while running
-          torso.rotation.x = Math.min(0.14, moveSpeed * 0.014);
-        } else {
-          // idle: legs straight, gentle breathing
-          legL.pivot.rotation.x = 0; legR.pivot.rotation.x = 0;
-          torso.rotation.x = 0;
-          var b = Math.sin(performance.now() * 0.002) * 0.012;
-          torso.position.y = 1.28 + b;
-          if (!aiming) { armL.pivot.rotation.x = 0; armR.pivot.rotation.x = 0; }
-        }
-        if (aiming) setAimPose(true); else if (!grounded || moveSpeed <= 0.4) setAimPose(false);
-        if (flashTimer > 0) {
-          flashTimer -= dt;
-          if (flashTimer <= 0) flash.material.opacity = 0;
-          else flash.rotation.z = Math.random() * Math.PI;
-        }
       }
     };
   }

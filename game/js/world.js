@@ -1,28 +1,78 @@
-// Rearguard — the yard: fenced 70x70 m arena, crates for cover, target stands.
-// Decoration pass: barrels, crate stacks, sandbags, trees, lamps, banners,
-// watchtower, shed, ground variation, sky. Everything is built from
-// Three.js primitives. No external assets.
-// Solid props join colliders (player) AND obstacleMeshes (camera raycast +
-// shooting), so the camera never clips through them and the player can't
-// walk through them. Flat ground detail stays non-solid.
+// Rearguard — the yard (threejs skill: shared geometry/materials,
+// InstancedMesh for repeats, one shadowed directional light, tight frustum).
+// Layout data lives in RGState.LAYOUT (plain numbers, single source of
+// truth); this file only DRAWS it. Solid props join colliders (player,
+// arithmetic in the step) AND obstacleMeshes (kept for the camera raycast
+// fallback in camera.js — the step's own pull-in uses the same AABBs).
+// r149: renderer.outputEncoding = THREE.sRGBEncoding (outputColorSpace is
+// r152+). No addons, no ES modules, no network.
 (function () {
-  var YARD = 35; // half-size of the yard
-  var colliders = [];   // {minX,maxX,minZ,maxZ} AABBs, for player + camera raycast targets
-  var obstacleMeshes = [];
-  var standPositions = [
-    { x: -26, z: -22 }, { x: -8, z: -26 }, { x: 12, z: -24 }, { x: 26, z: -18 }, { x: 28, z: 2 },
-    { x: 24, z: 22 }, { x: 6, z: 26 }, { x: -12, z: 24 }, { x: -26, z: 14 }, { x: -28, z: -6 }
-  ];
+  var YARD = 35;
 
-  function lambert(color) { return new THREE.MeshLambertMaterial({ color: color }); }
+  // One shared material per colour/surface (threejs-materials: reuse).
+  var matCache = {};
+  function lambert(color) {
+    if (!matCache[color]) matCache[color] = new THREE.MeshLambertMaterial({ color: color });
+    return matCache[color];
+  }
+  var basicCache = {};
   function basic(color, extra) {
-    var m = new THREE.MeshBasicMaterial({ color: color });
-    if (extra) for (var k in extra) m[k] = extra[k];
-    m.fog = false;
+    var key = color + '|' + JSON.stringify(extra || {});
+    if (!basicCache[key]) {
+      var m = new THREE.MeshBasicMaterial({ color: color });
+      if (extra) for (var k in extra) m[k] = extra[k];
+      m.fog = false;
+      basicCache[key] = m;
+    }
+    return basicCache[key];
+  }
+
+  // One shared unit geometry per shape, scaled per mesh (threejs-geometry).
+  var GEO = {};
+  function geo(name, make) {
+    if (!GEO[name]) GEO[name] = make();
+    return GEO[name];
+  }
+  function unitBox() { return geo('box', function () { return new THREE.BoxGeometry(1, 1, 1); }); }
+  function unitCyl() { return geo('cyl', function () { return new THREE.CylinderGeometry(0.5, 0.5, 1, 12); }); }
+  function unitSphere() { return geo('sph', function () { return new THREE.SphereGeometry(0.5, 12, 9); }); }
+  function unitCone() { return geo('cone', function () { return new THREE.ConeGeometry(0.5, 1, 8); }); }
+  function unitCircle() { return geo('circ', function () { return new THREE.CircleGeometry(0.5, 20); }); }
+  function unitPlane() { return geo('plane', function () { return new THREE.PlaneGeometry(1, 1); }); }
+
+  var colliders, obstacleMeshes;
+  var dummy = null; // Object3D for InstancedMesh matrices, created in build
+
+  function mesh(geoObj, mat, x, y, z, parent, castShadow) {
+    var m = new THREE.Mesh(geoObj, mat);
+    m.position.set(x, y, z);
+    if (castShadow) m.castShadow = true;
+    parent.add(m);
+    return m;
+  }
+  // Box from the shared unit cube, scaled — mesh + camera obstacle + AABB.
+  function solidBox(w, h, d, color, x, z, parent) {
+    var m = mesh(unitBox(), lambert(color), x, h / 2, z, parent, true);
+    m.scale.set(w, h, d);
+    obstacleMeshes.push(m);
+    return m;
+  }
+  function solidCyl(r, h, color, x, z, parent, seg) {
+    var g = seg ? geo('cyl' + seg, function () { return new THREE.CylinderGeometry(0.5, 0.5, 1, seg); }) : unitCyl();
+    var m = mesh(g, lambert(color), x, h / 2, z, parent, true);
+    m.scale.set(r * 2, h, r * 2);
+    obstacleMeshes.push(m);
+    return m;
+  }
+  function flatDisc(r, color, x, z, y, parent) {
+    var m = mesh(unitCircle(), lambert(color), x, y, z, parent, false);
+    m.rotation.x = -Math.PI / 2;
+    m.scale.set(r * 2, r * 2, 1);
+    m.receiveShadow = true;
     return m;
   }
 
-  // Seeded RNG: the scatter layout is identical on every run.
+  // Seeded RNG (same seed as the old build, so the scatter is identical).
   function mulberry32(a) {
     return function () {
       a |= 0; a = a + 0x6D2B79F5 | 0;
@@ -32,132 +82,126 @@
     };
   }
 
-  function box(w, h, d, color, x, y, z, parent) {
-    var m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), lambert(color));
-    m.position.set(x, y, z);
-    parent.add(m);
-    return m;
-  }
-
-  // Solid box: mesh + camera obstacle + player AABB collider.
-  function solidBox(w, h, d, color, x, z, parent) {
-    var m = box(w, h, d, color, x, h / 2, z, parent);
-    obstacleMeshes.push(m);
-    colliders.push({ minX: x - w / 2, maxX: x + w / 2, minZ: z - d / 2, maxZ: z + d / 2 });
-    return m;
-  }
-
-  // Solid cylinder (barrels, trunks): mesh + obstacle + AABB collider.
-  function solidCyl(r, h, color, x, z, parent) {
-    var m = new THREE.Mesh(new THREE.CylinderGeometry(r, r, h, 12), lambert(color));
-    m.position.set(x, h / 2, z);
-    parent.add(m);
-    obstacleMeshes.push(m);
-    colliders.push({ minX: x - r, maxX: x + r, minZ: z - r, maxZ: z + r });
-    return m;
-  }
-
-  // Visual-only box on top of a solid prop (e.g. a second-layer crate):
-  // blocks the camera + shots, but needs no extra player collider.
-  function topBox(w, h, d, color, x, y, z, parent, rotY) {
-    var m = box(w, h, d, color, x, y, z, parent);
-    if (rotY) m.rotation.y = rotY;
-    obstacleMeshes.push(m);
-    return m;
-  }
-
-  // Flat ground decal (circle or plane), non-solid.
-  function flat(geo, color, x, z, y, parent) {
-    var m = new THREE.Mesh(geo, lambert(color));
-    m.rotation.x = -Math.PI / 2;
-    m.position.set(x, y, z);
-    parent.add(m);
-    return m;
-  }
-
-  // Keep-clear circles for scatter placement: stands, spawn, staged drones,
-  // plus every solid prop as it is placed.
-  var keepClear = [];
-  standPositions.forEach(function (p) { keepClear.push({ x: p.x, z: p.z, r: 2.2 }); });
-  keepClear.push({ x: 0, z: 16, r: 3 });   // player spawn
-  keepClear.push({ x: 0, z: -2, r: 2 });   // aim-shot drone
-  keepClear.push({ x: -4, z: 2, r: 2 });   // play-shot drone
-  function markSolid(x, z, r) { keepClear.push({ x: x, z: z, r: r }); }
-  function blocked(x, z, pad) {
-    for (var i = 0; i < keepClear.length; i++) {
-      var c = keepClear[i];
-      var dx = x - c.x, dz = z - c.z;
-      if (dx * dx + dz * dz < (c.r + pad) * (c.r + pad)) return true;
+  // InstancedMesh helper: N copies of one geometry/material, matrices set
+  // from a list of {x,y,z,ry,sx,sy,sz}. (threejs-geometry InstancedMesh.)
+  function instanced(geoObj, mat, list, parent, shadow) {
+    var im = new THREE.InstancedMesh(geoObj, mat, list.length);
+    for (var i = 0; i < list.length; i++) {
+      var p = list[i];
+      dummy.position.set(p.x, p.y, p.z);
+      dummy.rotation.set(p.rx || 0, p.ry || 0, p.rz || 0);
+      dummy.scale.set(p.sx || 1, p.sy || 1, p.sz || 1);
+      dummy.updateMatrix();
+      im.setMatrixAt(i, dummy.matrix);
     }
-    return false;
+    im.instanceMatrix.needsUpdate = true;
+    if (shadow) { im.castShadow = true; }
+    im.receiveShadow = true;
+    parent.add(im);
+    return im;
   }
-  // The staged aim shot's sightline corridor: keep it free of tall clutter.
-  function inAimCorridor(x, z) { return x > -2.5 && x < 5.5 && z > -4.5 && z < 13; }
 
   function build(scene) {
+    var L = window.RGState.LAYOUT;
+    colliders = L.COLLIDERS;
+    obstacleMeshes = [];
+    dummy = new THREE.Object3D();
     scene.background = new THREE.Color(0x1b2a4a);
     scene.fog = new THREE.Fog(0x1b2a4a, 45, 110);
 
+    // Lighting (threejs-lighting): hemisphere fill + ONE directional sun
+    // with shadows. Tight frustum on the yard, 2048 map. No bloom, no
+    // shadowed point lights.
     var hemi = new THREE.HemisphereLight(0xbfd4ff, 0x3a2f22, 0.95);
     scene.add(hemi);
     var sun = new THREE.DirectionalLight(0xffe0b3, 1.1);
     sun.position.set(30, 45, 18);
+    sun.castShadow = true;
+    sun.shadow.mapSize.width = 2048;
+    sun.shadow.mapSize.height = 2048;
+    sun.shadow.camera.near = 5;
+    sun.shadow.camera.far = 120;
+    sun.shadow.camera.left = -40;
+    sun.shadow.camera.right = 40;
+    sun.shadow.camera.top = 40;
+    sun.shadow.camera.bottom = -40;
+    sun.shadow.bias = -0.0005;
+    sun.shadow.normalBias = 0.02;
     scene.add(sun);
+    scene.add(sun.target);
 
-    // ---- Sky: sun disc + halo + cloud clusters (fog:false so they stay bright)
-    var sunDisc = new THREE.Mesh(new THREE.CircleGeometry(6, 24), basic(0xffe9a8));
-    sunDisc.position.set(-70, 42, -60);
+    // ---- Sky: sun disc + halo + cloud clusters (fog:false, stay bright)
+    var sunDisc = mesh(unitCircle(), basic(0xffe9a8), -70, 42, -60, scene, false);
+    sunDisc.scale.set(12, 12, 1);
     sunDisc.lookAt(0, 2, 0);
-    scene.add(sunDisc);
-    var halo = new THREE.Mesh(new THREE.CircleGeometry(10, 24), basic(0xffc266, { transparent: true, opacity: 0.5 }));
-    halo.position.set(-70.6, 42.4, -60.6); // behind the disc, so the bright disc draws on top
+    var halo = mesh(unitCircle(), basic(0xffc266, { transparent: true, opacity: 0.5 }), -70.6, 42.4, -60.6, scene, false);
+    halo.scale.set(20, 20, 1);
     halo.lookAt(0, 2, 0);
-    scene.add(halo);
     var cloudCols = [[-45, 28, -55, 4.5], [30, 32, -60, 5], [55, 26, 20, 4], [-55, 30, 30, 5.5], [10, 34, 60, 4.5], [-20, 27, 55, 4]];
     cloudCols.forEach(function (c) {
       var grp = new THREE.Group();
       var sizes = [c[3], c[3] * 0.65, c[3] * 0.5];
       var offs = [[0, 0, 0], [c[3] * 0.8, -0.4, c[3] * 0.3], [-c[3] * 0.7, -0.3, -c[3] * 0.2]];
       for (var i = 0; i < 3; i++) {
-        var s = new THREE.Mesh(new THREE.SphereGeometry(sizes[i], 10, 8), basic(0xf5f2e8));
-        s.scale.y = 0.45;
-        s.position.set(offs[i][0], offs[i][1], offs[i][2]);
-        grp.add(s);
+        var s = mesh(unitSphere(), basic(0xf5f2e8), offs[i][0], offs[i][1], offs[i][2], grp, false);
+        s.scale.set(sizes[i] * 2, sizes[i] * 0.9, sizes[i] * 2);
       }
       grp.position.set(c[0], c[1], c[2]);
       scene.add(grp);
     });
 
-    // ---- Ground — pale yard with a darker dirt ring and a centre pad
-    var ground = new THREE.Mesh(new THREE.PlaneGeometry(YARD * 2 + 40, YARD * 2 + 40), lambert(0x8a7f63));
+    // ---- Ground
+    var ground = mesh(unitPlane(), lambert(0x8a7f63), 0, 0, 0, scene, false);
     ground.rotation.x = -Math.PI / 2;
-    scene.add(ground);
-    var pad = new THREE.Mesh(new THREE.CircleGeometry(9, 40), lambert(0x6f6a55));
-    pad.rotation.x = -Math.PI / 2; pad.position.y = 0.01;
-    scene.add(pad);
+    ground.scale.set(YARD * 2 + 40, YARD * 2 + 40, 1);
+    ground.receiveShadow = true;
+    var pad = flatDisc(9, 0x6f6a55, 0, 0, 0.01, scene);
 
-    // Dirt patches (seeded scatter, flat)
+    // keep-clear circles for scatter (stands, spawn, staged drones, solids)
+    var keepClear = [];
+    L.STANDS.forEach(function (p) { keepClear.push({ x: p.x, z: p.z, r: 2.2 }); });
+    keepClear.push({ x: 0, z: 16, r: 3 });
+    keepClear.push({ x: 0, z: -2, r: 2 });
+    keepClear.push({ x: -4, z: 2, r: 2 });
+    function markSolid(x, z, r) { keepClear.push({ x: x, z: z, r: r }); }
+    function blocked(x, z, padR) {
+      for (var i = 0; i < keepClear.length; i++) {
+        var c = keepClear[i], dx = x - c.x, dz = z - c.z;
+        if (dx * dx + dz * dz < (c.r + padR) * (c.r + padR)) return true;
+      }
+      return false;
+    }
+    function inAimCorridor(x, z) { return x > -2.5 && x < 5.5 && z > -4.5 && z < 13; }
+
     var rng = mulberry32(20261127);
+
+    // Dirt patches — InstancedMesh (was 12 separate meshes)
     var patchCols = [0x6b5a3a, 0x7a6a48, 0x5f5138];
+    var patchList = [];
     var placed = 0, guard = 0;
     while (placed < 12 && guard++ < 200) {
       var px = (rng() * 2 - 1) * 30, pz = (rng() * 2 - 1) * 30;
       if (blocked(px, pz, 2.5) || inAimCorridor(px, pz)) continue;
-      flat(new THREE.CircleGeometry(2 + rng() * 3, 20), patchCols[placed % 3], px, pz, 0.015, scene);
+      patchList.push({ x: px, y: 0.015, z: pz, rx: -Math.PI / 2, sx: (2 + rng() * 3) * 2, sy: (2 + rng() * 3) * 2, sz: 1 });
       placed++;
     }
-    // Worn path: spawn -> centre, plus a branch to the shed
-    var pz2;
-    for (pz2 = 33; pz2 >= 0; pz2 -= 2.4) {
-      flat(new THREE.CircleGeometry(1.4, 14), 0x8a7a55, Math.sin(pz2 * 0.35) * 1.3, pz2, 0.02, scene);
+    // one InstancedMesh per colour (3 draw calls for 12 patches)
+    patchCols.forEach(function (col, ci) {
+      var sub = patchList.filter(function (p, i) { return i % 3 === ci; });
+      if (sub.length) instanced(unitCircle(), lambert(col), sub, scene, false);
+    });
+    // Worn path — one InstancedMesh of discs (was ~30 separate meshes)
+    var pathList = [];
+    for (var pz2 = 33; pz2 >= 0; pz2 -= 2.4) {
+      pathList.push({ x: Math.sin(pz2 * 0.35) * 1.3, y: 0.02, z: pz2, rx: -Math.PI / 2, sx: 2.8, sy: 2.8, sz: 1 });
     }
     for (var pi = 0; pi <= 8; pi++) {
       var t = pi / 8;
-      flat(new THREE.CircleGeometry(1.3, 14), 0x8a7a55, 2 + t * 24, -2 - t * 22, 0.02, scene);
+      pathList.push({ x: 2 + t * 24, y: 0.02, z: -2 - t * 22, rx: -Math.PI / 2, sx: 2.6, sy: 2.6, sz: 1 });
     }
+    instanced(unitCircle(), lambert(0x8a7a55), pathList, scene, false);
 
-    // ---- Perimeter fence: low walls + posts, all collidable
-    var wallMat = lambert(0x5c5344);
+    // ---- Perimeter fence: low walls + posts + top rails
     var wallH = 2.6, wallT = 0.8;
     var walls = [
       { w: YARD * 2 + wallT * 2, d: wallT, x: 0, z: -YARD - wallT / 2 },
@@ -166,266 +210,230 @@
       { w: wallT, d: YARD * 2, x: YARD + wallT / 2, z: 0 }
     ];
     walls.forEach(function (s) {
-      var m = new THREE.Mesh(new THREE.BoxGeometry(s.w, wallH, s.d), wallMat);
-      m.position.set(s.x, wallH / 2, s.z);
-      scene.add(m);
+      var m = mesh(unitBox(), lambert(0x5c5344), s.x, wallH / 2, s.z, scene, true);
+      m.scale.set(s.w, wallH, s.d);
       obstacleMeshes.push(m);
-      colliders.push({ minX: s.x - s.w / 2, maxX: s.x + s.w / 2, minZ: s.z - s.d / 2, maxZ: s.z + s.d / 2 });
     });
-    // Fence posts (visual only) + top rails
+    // Fence posts — InstancedMesh (was 44 separate meshes)
+    var postList = [];
     for (var i = -YARD; i <= YARD; i += 7) {
-      box(0.5, 3.4, 0.5, 0x77694f, i, 1.7, -YARD - 0.2, scene);
-      box(0.5, 3.4, 0.5, 0x77694f, i, 1.7, YARD + 0.2, scene);
-      box(0.5, 3.4, 0.5, 0x77694f, -YARD - 0.2, 1.7, i, scene);
-      box(0.5, 3.4, 0.5, 0x77694f, YARD + 0.2, 1.7, i, scene);
+      postList.push({ x: i, y: 1.7, z: -YARD - 0.2, sx: 0.5, sy: 3.4, sz: 0.5 });
+      postList.push({ x: i, y: 1.7, z: YARD + 0.2, sx: 0.5, sy: 3.4, sz: 0.5 });
+      postList.push({ x: -YARD - 0.2, y: 1.7, z: i, sx: 0.5, sy: 3.4, sz: 0.5 });
+      postList.push({ x: YARD + 0.2, y: 1.7, z: i, sx: 0.5, sy: 3.4, sz: 0.5 });
     }
-    box(YARD * 2 + 1.6, 0.22, 0.22, 0x4a3f30, 0, 2.72, -YARD - 0.4, scene);
-    box(YARD * 2 + 1.6, 0.22, 0.22, 0x4a3f30, 0, 2.72, YARD + 0.4, scene);
-    box(0.22, 0.22, YARD * 2, 0x4a3f30, -YARD - 0.4, 2.72, 0, scene);
-    box(0.22, 0.22, YARD * 2, 0x4a3f30, YARD + 0.4, 2.72, 0, scene);
+    instanced(unitBox(), lambert(0x77694f), postList, scene, false);
+    var rail;
+    rail = mesh(unitBox(), lambert(0x4a3f30), 0, 2.72, -YARD - 0.4, scene, false); rail.scale.set(YARD * 2 + 1.6, 0.22, 0.22);
+    rail = mesh(unitBox(), lambert(0x4a3f30), 0, 2.72, YARD + 0.4, scene, false); rail.scale.set(YARD * 2 + 1.6, 0.22, 0.22);
+    rail = mesh(unitBox(), lambert(0x4a3f30), -YARD - 0.4, 2.72, 0, scene, false); rail.scale.set(0.22, 0.22, YARD * 2);
+    rail = mesh(unitBox(), lambert(0x4a3f30), YARD + 0.4, 2.72, 0, scene, false); rail.scale.set(0.22, 0.22, YARD * 2);
     // South gate arch (visual anchor, posts solid)
-    var gatePostL = box(0.6, 4.6, 0.6, 0x5c4632, -2.2, 2.3, 34.9, scene);
-    var gatePostR = box(0.6, 4.6, 0.6, 0x5c4632, 2.2, 2.3, 34.9, scene);
-    var archBeam = box(5.6, 0.5, 0.7, 0x5c4632, 0, 4.7, 34.9, scene);
-    var sign = box(2.0, 0.8, 0.12, 0xd9a441, 0, 3.9, 34.85, scene);
+    var gatePostL = mesh(unitBox(), lambert(0x5c4632), -2.2, 2.3, 34.9, scene, true); gatePostL.scale.set(0.6, 4.6, 0.6);
+    var gatePostR = mesh(unitBox(), lambert(0x5c4632), 2.2, 2.3, 34.9, scene, true); gatePostR.scale.set(0.6, 4.6, 0.6);
+    var archBeam = mesh(unitBox(), lambert(0x5c4632), 0, 4.7, 34.9, scene, true); archBeam.scale.set(5.6, 0.5, 0.7);
+    var sign = mesh(unitBox(), lambert(0xd9a441), 0, 3.9, 34.85, scene, false); sign.scale.set(2.0, 0.8, 0.12);
     [gatePostL, gatePostR, archBeam, sign].forEach(function (m) { obstacleMeshes.push(m); });
-    colliders.push({ minX: -2.55, maxX: -1.85, minZ: 34.6, maxZ: 35.2 });
-    colliders.push({ minX: 1.85, maxX: 2.55, minZ: 34.6, maxZ: 35.2 });
 
-    // ---- Crates — cover + camera collision. Positions chosen so no spawn is boxed in.
-    var crateDefs = [
-      { x: -12, z: -10, s: 2.4, h: 2.4 }, { x: 10, z: -14, s: 2.0, h: 2.0 },
-      { x: -18, z: 8, s: 2.8, h: 2.8 }, { x: 14, z: 10, s: 2.4, h: 2.4 },
-      { x: -6, z: 16, s: 2.0, h: 2.0 }, { x: 20, z: -4, s: 3.0, h: 2.2 },
-      { x: -24, z: -20, s: 2.2, h: 2.2 }, { x: 4, z: -24, s: 2.6, h: 2.6 },
-      { x: 24, z: 20, s: 2.2, h: 2.2 }, { x: -2, z: 2, s: 1.8, h: 1.8 }
-    ];
+    // ---- Crates (shared unit box + cached materials)
     var crateColors = [0xa08050, 0x8f7a56, 0x9c8a5e];
-    crateDefs.forEach(function (c, i) {
-      var m = box(c.s, c.h, c.s, crateColors[i % crateColors.length], c.x, c.h / 2, c.z, scene);
-      box(c.s + 0.06, 0.18, c.s + 0.06, 0x6b5a3a, c.x, c.h - 0.25, c.z, scene);
+    L.CRATES.forEach(function (c, ci) {
+      var m = mesh(unitBox(), lambert(crateColors[ci % 3]), c.x, c.h / 2, c.z, scene, true);
+      m.scale.set(c.s, c.h, c.s);
+      var band = mesh(unitBox(), lambert(0x6b5a3a), c.x, c.h - 0.25, c.z, scene, false);
+      band.scale.set(c.s + 0.06, 0.18, c.s + 0.06);
       obstacleMeshes.push(m);
-      colliders.push({ minX: c.x - c.s / 2, maxX: c.x + c.s / 2, minZ: c.z - c.s / 2, maxZ: c.z + c.s / 2 });
       markSolid(c.x, c.z, c.s / 2 + 0.8);
     });
-    // Second-layer crates on four existing stacks (visual top boxes)
-    topBox(1.6, 1.6, 1.6, 0x8f7a56, -12, 2.4 + 0.8, -10, scene, 0.3);
-    topBox(1.5, 1.5, 1.5, 0x9c8a5e, 14, 2.4 + 0.75, 10, scene, -0.35);
-    topBox(1.8, 1.8, 1.8, 0xa08050, -18, 2.8 + 0.9, 8, scene, -0.25);
-    topBox(1.6, 1.6, 1.6, 0x8f7a56, 20, 2.2 + 0.8, -4, scene, 0.45);
-    // Two new stacked pairs
-    solidBox(2.2, 2.2, 2.2, 0xa08050, 16, -20, scene);
-    topBox(1.4, 1.4, 1.4, 0x9c8a5e, 16, 2.2 + 0.7, -20, scene, 0.5);
-    markSolid(16, -20, 2.2);
-    solidBox(2.4, 2.4, 2.4, 0x8f7a56, -22, -14, scene);
-    topBox(1.5, 1.5, 1.5, 0xa08050, -22, 2.4 + 0.75, -14, scene, -0.4);
-    markSolid(-22, -14, 2.2);
+    // Second-layer crates on four stacks (visual top boxes)
+    function topBox(w, h, d, color, x, y, z, rotY) {
+      var m = mesh(unitBox(), lambert(color), x, y, z, scene, true);
+      m.scale.set(w, h, d);
+      if (rotY) m.rotation.y = rotY;
+      obstacleMeshes.push(m);
+      return m;
+    }
+    topBox(1.6, 1.6, 1.6, 0x8f7a56, -12, 2.4 + 0.8, -10, 0.3);
+    topBox(1.5, 1.5, 1.5, 0x9c8a5e, 14, 2.4 + 0.75, 10, -0.35);
+    topBox(1.8, 1.8, 1.8, 0xa08050, -18, 2.8 + 0.9, 8, -0.25);
+    topBox(1.6, 1.6, 1.6, 0x8f7a56, 20, 2.2 + 0.8, -4, 0.45);
+    topBox(1.4, 1.4, 1.4, 0x9c8a5e, 16, 2.2 + 0.7, -20, 0.5);
+    topBox(1.5, 1.5, 1.5, 0xa08050, -22, 2.4 + 0.75, -14, -0.4);
 
     // ---- Barrel clusters (solid)
     var barrelCols = [0x9c4a32, 0x6b7a3a, 0x5a6a7a, 0xc9962e];
-    var clusters = [
-      [[-16, -2], [-15, -1.2], [-16.9, -1.1]],
-      [[18, 16], [19, 16.8], [17.2, 17]],
-      [[-8, -20], [-7, -20.9], [-9, -20.8]],
-      [[22, 8], [22.9, 8.8], [21.2, 8.9]],
-      [[10, 28], [11, 28.9], [9.1, 28.8]]
-    ];
-    clusters.forEach(function (cl, ci) {
+    L.BARREL_CLUSTERS.forEach(function (cl, ci) {
       cl.forEach(function (p, bi) {
         solidCyl(0.45, 1.1, barrelCols[(ci + bi) % barrelCols.length], p[0], p[1], scene);
       });
       markSolid(cl[0][0], cl[0][1], 1.8);
     });
 
-    // ---- Sandbag lines (solid, low) — one AABB per line, meshes block camera
+    // ---- Sandbag lines (solid, low)
     var bagCols = [0xb09a6a, 0x9a8a5e, 0xa89468];
-    function sandbagLine(z, x0, x1) {
-      var n = Math.round((x1 - x0) / 1.0);
+    L.SANDBAGS.forEach(function (s) {
+      var n = Math.round((s.x1 - s.x0) / 1.0);
       for (var i = 0; i <= n; i++) {
-        var bx = x0 + i * 1.0;
-        var b1 = box(0.95, 0.32, 0.5, bagCols[i % 3], bx, 0.16, z, scene);
+        var bx = s.x0 + i * 1.0;
+        var b1 = mesh(unitBox(), lambert(bagCols[i % 3]), bx, 0.16, s.z, scene, false);
+        b1.scale.set(0.95, 0.32, 0.5);
         obstacleMeshes.push(b1);
         if (i < n) {
-          var b2 = box(0.95, 0.32, 0.5, bagCols[(i + 1) % 3], bx + 0.5, 0.48, z, scene);
+          var b2 = mesh(unitBox(), lambert(bagCols[(i + 1) % 3]), bx + 0.5, 0.48, s.z, scene, false);
+          b2.scale.set(0.95, 0.32, 0.5);
           obstacleMeshes.push(b2);
         }
       }
-      colliders.push({ minX: x0 - 0.5, maxX: x1 + 0.5, minZ: z - 0.3, maxZ: z + 0.3 });
-      markSolid((x0 + x1) / 2, z, (x1 - x0) / 2 + 1);
-    }
-    sandbagLine(-8, -16, -8);
-    sandbagLine(20, 8, 16);
+      markSolid((s.x0 + s.x1) / 2, s.z, (s.x1 - s.x0) / 2 + 1);
+    });
 
     // ---- Trees (solid trunks) + bushes (soft, non-solid)
     var treeCols = [0x3f6b2f, 0x4a7a35, 0x35592a];
-    [[-29, -28], [29, 28], [29, -28]].forEach(function (p, ti) {
-      solidCyl(0.32, 3.2, 0x6b4a2f, p[0], p[1], scene);
-      var f1 = new THREE.Mesh(new THREE.SphereGeometry(2.3, 10, 8), lambert(treeCols[ti % 3]));
-      f1.position.set(p[0], 4.0, p[1]); scene.add(f1); obstacleMeshes.push(f1);
-      var f2 = new THREE.Mesh(new THREE.SphereGeometry(1.6, 10, 8), lambert(treeCols[(ti + 1) % 3]));
-      f2.position.set(p[0] + 0.9, 4.9, p[1] + 0.4); scene.add(f2); obstacleMeshes.push(f2);
-      var f3 = new THREE.Mesh(new THREE.SphereGeometry(1.3, 10, 8), lambert(treeCols[(ti + 2) % 3]));
-      f3.position.set(p[0] - 0.8, 4.6, p[1] - 0.5); scene.add(f3); obstacleMeshes.push(f3);
-      markSolid(p[0], p[1], 1.2);
+    L.TREES.forEach(function (p, ti) {
+      solidCyl(0.32, 3.2, 0x6b4a2f, p.x, p.z, scene, 8);
+      var f1 = mesh(unitSphere(), lambert(treeCols[ti % 3]), p.x, 4.0, p.z, scene, true);
+      f1.scale.set(4.6, 4.6, 4.6);
+      var f2 = mesh(unitSphere(), lambert(treeCols[(ti + 1) % 3]), p.x + 0.9, 4.9, p.z + 0.4, scene, true);
+      f2.scale.set(3.2, 3.2, 3.2);
+      var f3 = mesh(unitSphere(), lambert(treeCols[(ti + 2) % 3]), p.x - 0.8, 4.6, p.z - 0.5, scene, true);
+      f3.scale.set(2.6, 2.6, 2.6);
+      obstacleMeshes.push(f1, f2, f3);
+      markSolid(p.x, p.z, 1.2);
     });
     [[-31, 2, 1.1], [31, -12, 1.2], [2, -32, 1.0], [-12, 32, 1.3], [22, 32, 0.9], [-32, 20, 1.1]].forEach(function (b, bi) {
-      var bush = new THREE.Mesh(new THREE.SphereGeometry(b[2], 10, 8), lambert(treeCols[bi % 3]));
-      bush.scale.y = 0.75;
-      bush.position.set(b[0], 0.55, b[1]);
-      scene.add(bush);
+      var bush = mesh(unitSphere(), lambert(treeCols[bi % 3]), b[0], 0.55, b[1], scene, false);
+      bush.scale.set(b[2] * 2, b[2] * 1.5, b[2] * 2);
     });
 
-    // ---- Lamp posts: 4 original corners + 4 mid-edge (solid, glow spheres)
+    // ---- Lamp posts: 4 tall corners + 4 mid-edge (solid, glow spheres)
     [[-32, -32], [32, -32], [-32, 32], [32, 32]].forEach(function (p) {
-      var pole = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.16, 7, 8), lambert(0x3c3a35));
-      pole.position.set(p[0], 3.5, p[1]);
-      scene.add(pole);
-      var lamp = new THREE.Mesh(new THREE.SphereGeometry(0.45, 10, 8), basic(0xffe9a8));
-      lamp.position.set(p[0], 7.1, p[1]);
-      scene.add(lamp);
+      var pole = mesh(unitCyl(), lambert(0x3c3a35), p[0], 3.5, p[1], scene, false);
+      pole.scale.set(0.24, 7, 0.32);
+      var lamp = mesh(unitSphere(), basic(0xffe9a8), p[0], 7.1, p[1], scene, false);
+      lamp.scale.set(0.9, 0.9, 0.9);
       obstacleMeshes.push(pole, lamp);
     });
-    [[-18, -34.6, -1], [18, -34.6, -1], [-18, 34.6, 1], [18, 34.6, 1]].forEach(function (p) {
-      var pole2 = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.14, 5, 8), lambert(0x3c3a35));
-      pole2.position.set(p[0], 2.5, p[1]);
-      scene.add(pole2);
-      var glow = new THREE.Mesh(new THREE.SphereGeometry(0.38, 10, 8), basic(0xffe9a8));
-      glow.position.set(p[0], 5.0, p[1] + p[2] * 0.35);
-      scene.add(glow);
-      var shade = new THREE.Mesh(new THREE.ConeGeometry(0.5, 0.35, 10), lambert(0x2f2d2a));
-      shade.position.set(p[0], 5.35, p[1] + p[2] * 0.35);
-      scene.add(shade);
+    L.LAMPS.forEach(function (p) {
+      var dz = p.z < 0 ? -1 : 1;
+      var pole2 = mesh(unitCyl(), lambert(0x3c3a35), p.x, 2.5, p.z, scene, false);
+      pole2.scale.set(0.22, 5, 0.28);
+      var glow = mesh(unitSphere(), basic(0xffe9a8), p.x, 5.0, p.z + dz * 0.35, scene, false);
+      glow.scale.set(0.76, 0.76, 0.76);
+      var shade = mesh(unitCone(), lambert(0x2f2d2a), p.x, 5.35, p.z + dz * 0.35, scene, false);
+      shade.scale.set(1.0, 0.35, 1.0);
       obstacleMeshes.push(pole2, glow, shade);
-      colliders.push({ minX: p[0] - 0.2, maxX: p[0] + 0.2, minZ: p[1] - 0.2, maxZ: p[1] + 0.2 });
-      markSolid(p[0], p[1], 0.8);
+      markSolid(p.x, p.z, 0.8);
     });
 
     // ---- Banners on poles along the fences (solid poles, DoubleSide flags)
     var bannerCols = [0xc0392b, 0x1f8a70, 0xe6b800, 0x7a4a9c];
-    [[-10, -34.6, -1], [10, -34.6, -1], [-10, 34.6, 1], [10, 34.6, 1]].forEach(function (p, bi) {
-      var pole3 = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.11, 4.2, 8), lambert(0x4a4438));
-      pole3.position.set(p[0], 2.1, p[1]);
-      scene.add(pole3);
+    L.BANNERS.forEach(function (p, bi) {
+      var dz2 = p.z < 0 ? -1 : 1;
+      var pole3 = mesh(unitCyl(), lambert(0x4a4438), p.x, 2.1, p.z, scene, false);
+      pole3.scale.set(0.18, 4.2, 0.22);
       var flagMat = lambert(bannerCols[bi]);
       flagMat.side = THREE.DoubleSide;
-      var flag = new THREE.Mesh(new THREE.PlaneGeometry(0.9, 1.7), flagMat);
-      flag.position.set(p[0], 3.1, p[1] + p[2] * 0.15);
-      scene.add(flag);
+      var flag = mesh(unitPlane(), flagMat, p.x, 3.1, p.z + dz2 * 0.15, scene, false);
+      flag.scale.set(0.9, 1.7, 1);
       obstacleMeshes.push(pole3, flag);
-      colliders.push({ minX: p[0] - 0.2, maxX: p[0] + 0.2, minZ: p[1] - 0.2, maxZ: p[1] + 0.2 });
-      markSolid(p[0], p[1], 0.8);
+      markSolid(p.x, p.z, 0.8);
     });
 
     // ---- Watchtower, NW corner (solid)
-    var tx = -28, tz = 28;
+    var tx = L.TOWER.x, tz = L.TOWER.z;
     var legCols = 0x5c4632;
     var towerMeshes = [];
     [[-1.35, -1.35], [1.35, -1.35], [-1.35, 1.35], [1.35, 1.35]].forEach(function (o) {
-      towerMeshes.push(box(0.32, 4.4, 0.32, legCols, tx + o[0], 2.2, tz + o[1], scene));
+      var leg = mesh(unitBox(), lambert(legCols), tx + o[0], 2.2, tz + o[1], scene, true);
+      leg.scale.set(0.32, 4.4, 0.32);
+      towerMeshes.push(leg);
     });
-    towerMeshes.push(box(3.4, 0.3, 3.4, 0x77694f, tx, 4.55, tz, scene));
-    towerMeshes.push(box(3.4, 0.55, 0.08, 0x4a3f30, tx, 5.05, tz - 1.66, scene));
-    towerMeshes.push(box(3.4, 0.55, 0.08, 0x4a3f30, tx, 5.05, tz + 1.66, scene));
-    towerMeshes.push(box(0.08, 0.55, 3.4, 0x4a3f30, tx - 1.66, 5.05, tz, scene));
-    towerMeshes.push(box(0.08, 0.55, 3.4, 0x4a3f30, tx + 1.66, 5.05, tz, scene));
-    [[-1.55, -1.55], [1.55, -1.55], [-1.55, 1.55], [1.55, 1.55]].forEach(function (o) {
-      towerMeshes.push(box(0.14, 1.3, 0.14, legCols, tx + o[0], 5.35, tz + o[1], scene));
-    });
-    towerMeshes.push(box(3.9, 0.16, 3.9, 0x8a4a32, tx, 6.1, tz, scene));
-    towerMeshes.push(box(0.5, 4.4, 0.08, 0x6b5a3a, tx, 2.2, tz + 1.62, scene)); // ladder
-    for (var r = 0; r < 6; r++) {
-      towerMeshes.push(box(0.5, 0.08, 0.12, 0x4a3f30, tx, 0.5 + r * 0.7, tz + 1.66, scene));
+    function towerBox(w, h, d, color, x, y, z) {
+      var m = mesh(unitBox(), lambert(color), x, y, z, scene, true);
+      m.scale.set(w, h, d);
+      towerMeshes.push(m);
+      return m;
     }
+    towerBox(3.4, 0.3, 3.4, 0x77694f, tx, 4.55, tz);
+    towerBox(3.4, 0.55, 0.08, 0x4a3f30, tx, 5.05, tz - 1.66);
+    towerBox(3.4, 0.55, 0.08, 0x4a3f30, tx, 5.05, tz + 1.66);
+    towerBox(0.08, 0.55, 3.4, 0x4a3f30, tx - 1.66, 5.05, tz);
+    towerBox(0.08, 0.55, 3.4, 0x4a3f30, tx + 1.66, 5.05, tz);
+    [[-1.55, -1.55], [1.55, -1.55], [-1.55, 1.55], [1.55, 1.55]].forEach(function (o) {
+      towerBox(0.14, 1.3, 0.14, legCols, tx + o[0], 5.35, tz + o[1]);
+    });
+    towerBox(3.9, 0.16, 3.9, 0x8a4a32, tx, 6.1, tz);
+    towerBox(0.5, 4.4, 0.08, 0x6b5a3a, tx, 2.2, tz + 1.62);
+    for (var r = 0; r < 6; r++) towerBox(0.5, 0.08, 0.12, 0x4a3f30, tx, 0.5 + r * 0.7, tz + 1.66);
     towerMeshes.forEach(function (m) { obstacleMeshes.push(m); });
-    colliders.push({ minX: tx - 1.7, maxX: tx + 1.7, minZ: tz - 1.7, maxZ: tz + 1.7 });
     markSolid(tx, tz, 3);
 
     // ---- Shed, SE corner (solid)
-    var sx = 28, sz = -26;
-    var shed = solidBox(4.2, 2.6, 3.2, 0x7a6a4a, sx, sz, scene);
-    var shedRoof = box(4.9, 0.18, 3.9, 0x8a4a32, sx, 2.95, sz, scene);
+    var sx = L.SHED.x, sz = L.SHED.z;
+    solidBox(4.2, 2.6, 3.2, 0x7a6a4a, sx, sz, scene);
+    var shedRoof = mesh(unitBox(), lambert(0x8a4a32), sx, 2.95, sz, scene, true);
+    shedRoof.scale.set(4.9, 0.18, 3.9);
     shedRoof.rotation.x = 0.28;
     obstacleMeshes.push(shedRoof);
-    box(1.0, 1.9, 0.06, 0x4a3524, sx, 0.95, sz + 1.62, scene); // door, south face
-    var win = box(0.06, 0.8, 0.8, 0xffd27a, sx + 2.12, 1.7, sz, scene); // window, east face
+    var door = mesh(unitBox(), lambert(0x4a3524), sx, 0.95, sz + 1.62, scene, false);
+    door.scale.set(1.0, 1.9, 0.06);
+    var win = mesh(unitBox(), lambert(0xffd27a), sx + 2.12, 1.7, sz, scene, false);
+    win.scale.set(0.06, 0.8, 0.8);
     obstacleMeshes.push(win);
     markSolid(sx, sz, 3.2);
 
-    // ---- Target stands — 10 fixed posts around the yard where boards pop up
-    standPositions.forEach(function (p) {
-      var post = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.22, 1.1, 8), lambert(0x4a4438));
-      post.position.set(p.x, 0.55, p.z);
-      scene.add(post);
+    // ---- Target stands — InstancedMesh (was 10 separate meshes)
+    var standList = L.STANDS.map(function (p) {
+      return { x: p.x, y: 0.55, z: p.z, sx: 0.36, sy: 1.1, sz: 0.44 };
     });
+    instanced(unitCyl(), lambert(0x4a4438), standList, scene, false);
 
-    // ---- Scatter: grass tufts + small rocks (non-solid, seeded)
+    // ---- Scatter: grass tufts + small rocks — InstancedMesh
     var tuftCols = [0x5a7a3a, 0x6b8a42, 0x4a6a30];
+    var tuftLists = [[], [], []];
     var placedT = 0, guardT = 0;
     while (placedT < 48 && guardT++ < 400) {
       var tx2 = (rng() * 2 - 1) * 33, tz2 = (rng() * 2 - 1) * 33;
       if (blocked(tx2, tz2, 1.0) || inAimCorridor(tx2, tz2)) continue;
-      var tuft = new THREE.Mesh(new THREE.ConeGeometry(0.14, 0.5, 5), lambert(tuftCols[placedT % 3]));
-      tuft.position.set(tx2, 0.25, tz2);
-      scene.add(tuft);
+      tuftLists[placedT % 3].push({ x: tx2, y: 0.25, z: tz2, sx: 0.28, sy: 0.5, sz: 0.28 });
       placedT++;
     }
+    tuftLists.forEach(function (list, i) {
+      if (list.length) instanced(unitCone(), lambert(tuftCols[i]), list, scene, false);
+    });
     var rockCols = [0x8a8a86, 0x75756f];
+    var rockGeo = geo('dodec', function () { return new THREE.DodecahedronGeometry(0.5, 0); });
+    var rockLists = [[], []];
     var placedR = 0, guardR = 0;
     while (placedR < 12 && guardR++ < 200) {
       var rx = (rng() * 2 - 1) * 33, rz = (rng() * 2 - 1) * 33;
       if (blocked(rx, rz, 1.0) || inAimCorridor(rx, rz)) continue;
-      var rock = new THREE.Mesh(new THREE.DodecahedronGeometry(0.35 + rng() * 0.3, 0), lambert(rockCols[placedR % 2]));
-      rock.scale.y = 0.6;
-      rock.rotation.y = rng() * Math.PI;
-      rock.position.set(rx, 0.15, rz);
-      scene.add(rock);
+      rockLists[placedR % 2].push({ x: rx, y: 0.15, z: rz, ry: rng() * Math.PI, sx: 0.7 + rng() * 0.6, sy: 0.42 + rng() * 0.36, sz: 0.7 + rng() * 0.6 });
       placedR++;
     }
+    rockLists.forEach(function (list, i) {
+      if (list.length) instanced(rockGeo, lambert(rockCols[i]), list, scene, false);
+    });
 
     // Distant hills silhouette (outside the fence, visual only)
     for (var h = 0; h < 8; h++) {
       var ang = h / 8 * Math.PI * 2 + 0.35;
-      var hill = new THREE.Mesh(new THREE.SphereGeometry(18 + (h % 3) * 6, 12, 8), lambert(0x2c3a55));
-      hill.scale.y = 0.32;
-      hill.position.set(Math.cos(ang) * 62, -1, Math.sin(ang) * 62);
-      scene.add(hill);
+      var hill = mesh(unitSphere(), lambert(0x2c3a55), Math.cos(ang) * 62, -1, Math.sin(ang) * 62, scene, false);
+      hill.scale.set((18 + (h % 3) * 6) * 2, (18 + (h % 3) * 6) * 0.64, (18 + (h % 3) * 6) * 2);
     }
+
+    window.RGWorld.colliders = colliders;
+    window.RGWorld.obstacleMeshes = obstacleMeshes;
   }
 
-  // Push a circle (x,z,r) out of every AABB collider. Returns corrected {x,z}.
-  function resolveCircle(x, z, r) {
-    for (var i = 0; i < colliders.length; i++) {
-      var c = colliders[i];
-      var nx = Math.max(c.minX, Math.min(x, c.maxX));
-      var nz = Math.max(c.minZ, Math.min(z, c.maxZ));
-      var dx = x - nx, dz = z - nz;
-      var d2 = dx * dx + dz * dz;
-      if (d2 < r * r) {
-        if (d2 > 1e-6) {
-          var d = Math.sqrt(d2);
-          x = nx + dx / d * r;
-          z = nz + dz / d * r;
-        } else {
-          // centre inside the box: push out along the smallest penetration axis
-          var px = Math.min(x - c.minX, c.maxX - x);
-          var pz = Math.min(z - c.minZ, c.maxZ - z);
-          if (px < pz) x = (x - c.minX < c.maxX - x) ? c.minX - r : c.maxX + r;
-          else z = (z - c.minZ < c.maxZ - z) ? c.minZ - r : c.maxZ + r;
-        }
-      }
-    }
-    // Yard bounds (inside the fence)
-    x = Math.max(-YARD + 0.6, Math.min(YARD - 0.6, x));
-    z = Math.max(-YARD + 0.6, Math.min(YARD - 0.6, z));
-    return { x: x, z: z };
-  }
+  function resolveCircle(x, z, r) { return window.RGState.resolveCircle(x, z, r); }
 
   window.RGWorld = {
     YARD: YARD,
     build: build,
-    colliders: colliders,
-    obstacleMeshes: obstacleMeshes,
-    standPositions: standPositions,
+    colliders: null,
+    obstacleMeshes: [],
+    standPositions: window.RGState.LAYOUT.STANDS,
     resolveCircle: resolveCircle
   };
 })();

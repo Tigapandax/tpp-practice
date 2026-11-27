@@ -4,6 +4,19 @@ A browser third-person shooter built with Three.js. You are the rearguard of a f
 
 The camera sits over your shoulder: you always see your character, the mouse orbits the camera around them, and the camera pulls in instead of clipping through walls and crates.
 
+> **Rebuilt 28 Nov 2026 on the raea-3d + threejs skills** (commit: see git log).
+> The game is the same; the architecture is new — a pure state fold
+> (`js/state.js`: `step(state, input) -> newState`, plain numbers, no meshes,
+> no `Math.random`, delays in frames), one state machine per entity
+> (player idle/run/air/land/hurt, drone chase/explode, target
+> rising/up/falling, game menu/playing/paused/won/over), collisions and the
+> hitscan as arithmetic in the step, camera pose computed in the step,
+> `InstancedMesh` for grass/rocks/fence posts/stands/dirt/path, one shared
+> material per colour, one shadowed directional light (2048 map, tight
+> frustum), sound on transitions only. Same features, same ornaments,
+> same controls. The old build (27 Nov, commits `8ae3773` + `bf3d649`) is
+> still in git history.
+
 ## Play it
 
 ```bash
@@ -45,21 +58,28 @@ game/
   index.html          game shell, HUD and screens
   vendor/three.min.js Three.js r149, official release build (vendored)
   js/
-    main.js           game loop, input, movement, shooting, waves
+    state.js          PURE game state: step(state, input), state machines,
+                      seeded RNG, arithmetic collisions + hitscan, camera
+                      pose, yard layout data. Runs in Node too (sim).
+    main.js           renderer, input, fixed 60 steps/s loop, draw from state
     world.js          yard, fence, crates, target stands, collision
-    character.js      primitive humanoid + procedural animation
-    camera.js         over-shoulder follow + collision
-    enemies.js        rusher drones, pop-up targets, wave director
+    character.js      primitive humanoid + procedural animation (pose from state)
+    camera.js         over-shoulder follow (pose copied from state)
+    enemies.js        drone/target mesh pool, keyed by stable entity id
     hud.js            DOM HUD, banners, hitmarker, vignette
-    audio.js          synthesised WebAudio SFX
+    audio.js          synthesised WebAudio SFX (frame-scheduled, no timers)
     stage.js          deterministic ?shot= staging for screenshots
   screenshots/        4 real renders of the game
+tools/
+  auto-player.js      Node simulation: closed-loop aimer bot + idle bot
+                      (node tools/auto-player.js)
 ```
 
 ## Honest limits
 
-- Live play with a real mouse (Pointer Lock) has not been playtested — headless browsers can't lock the pointer. Mouse-look, shooting and wave flow are verified by code and the same render path the screenshots use.
-- Wave balance (drone speed/damage, wave sizes) is untested in live play — no auto-player simulation was built for this one. Expect a tuning pass after a human plays a full round.
+- Live play with a real mouse (Pointer Lock) has not been playtested — headless browsers can't lock the pointer. Mouse-look, shooting and wave flow are verified by code, the auto-player simulation and the same render path the screenshots use.
+- Wave balance was checked by simulation, not by a human: a closed-loop aimer bot wins all 5 waves in ~70 s (hp 88, score 6175, 51% accuracy, 136 shots / 69 hits) and an idle bot that never fires loses on wave 3 in ~48 s. So the game is winnable AND losable, but human balance (drone speed/damage, wave sizes) is still untested — expect a tuning pass after a human plays a full round.
+- r149 note, found by testing: with `outputEncoding = sRGBEncoding` + ACES tone mapping the scene blew out to near-white at exposure 1.0; the build ships at exposure 0.65, which restores the dusk look. Don't raise it without re-checking a screenshot.
 
 ## License
 

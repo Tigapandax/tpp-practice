@@ -1,9 +1,10 @@
 // Rearguard — HUD: DOM score/wave/timer/health/ammo, crosshair, hitmarker,
-// damage vignette and wave banners.
+// damage vignette and wave banners. Opaque panels over the 3D (raea: never
+// partly-transparent page elements over 3D where it matters). Flash
+// timings are counted in FRAMES via tick(), called once per rendered frame.
 (function () {
   function el(id) { return document.getElementById(id); }
-  var bannerTimer = null;
-  var hitTimer = null;
+  var hitF = 0, dmgF = 0;
 
   function fmtTime(sec) {
     var m = Math.floor(sec / 60), s = Math.floor(sec % 60);
@@ -25,24 +26,25 @@
       fill.style.background = s.hp > 50 ? 'linear-gradient(90deg,#37d67a,#a3e635)' :
         s.hp > 25 ? 'linear-gradient(90deg,#f5a623,#ffd166)' : 'linear-gradient(90deg,#e23b3b,#ff7a7a)';
       el('hud-ammo').textContent = s.ammo + ' / ' + s.mag;
+      var b = el('banner');
+      if (s.bannerF > 0 && s.banner) {
+        b.textContent = s.banner.text;
+        b.style.display = 'block';
+      } else {
+        b.style.display = 'none';
+      }
+    },
+    tick: function () {
+      if (hitF > 0) { hitF -= 1; if (hitF <= 0) el('hitmarker').style.display = 'none'; }
+      if (dmgF > 0) { dmgF -= 1; if (dmgF <= 0) el('vignette').style.display = 'none'; }
     },
     hitmarker: function () {
-      var h = el('hitmarker');
-      h.style.display = 'block';
-      clearTimeout(hitTimer);
-      hitTimer = setTimeout(function () { h.style.display = 'none'; }, 120);
+      el('hitmarker').style.display = 'block';
+      hitF = 7; // ~120ms at 60fps
     },
     damage: function () {
-      var v = el('vignette');
-      v.style.display = 'block';
-      setTimeout(function () { v.style.display = 'none'; }, 260);
-    },
-    banner: function (text) {
-      var b = el('banner');
-      b.textContent = text;
-      b.style.display = 'block';
-      clearTimeout(bannerTimer);
-      bannerTimer = setTimeout(function () { b.style.display = 'none'; }, 1800);
+      el('vignette').style.display = 'block';
+      dmgF = 16; // ~260ms at 60fps
     },
     showScreen: function (name) {
       ['screen-start', 'screen-pause', 'screen-end'].forEach(function (id) {
